@@ -213,7 +213,8 @@ WHERE secret_hash = sqlc.arg(secret_hash)
 -- name: TouchAPIKey :exec
 UPDATE /* TEMPLATE: schema */api_keys
 SET last_used_at = now()
-WHERE id = sqlc.arg(id);
+WHERE id = sqlc.arg(id)
+  AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds');
 
 -- name: RevokeAPIKey :execrows
 UPDATE /* TEMPLATE: schema */api_keys
@@ -250,7 +251,8 @@ LIMIT 1;
 UPDATE /* TEMPLATE: schema */sessions
 SET last_used_at = now()
 WHERE id = sqlc.arg(session_id)
-  AND revoked_at IS NULL;
+  AND revoked_at IS NULL
+  AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds');
 
 -- name: UpdateSessionTelegramSession :execrows
 UPDATE /* TEMPLATE: schema */sessions
