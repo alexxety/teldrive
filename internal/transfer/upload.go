@@ -32,8 +32,17 @@ var (
 	ErrUploadNotConfigured = errors.New("upload pipeline is not configured")
 )
 
-const partCleanupTimeout = 5 * time.Second
-const defaultLeaseRenewInterval = 20 * time.Second
+const (
+	partCleanupTimeout        = 5 * time.Second
+	storePartTimeout          = 15 * time.Second
+	storePartVerifyTimeout    = 10 * time.Second
+	leaseRenewTimeout         = 10 * time.Second
+	leaseRenewRetryInterval   = 5 * time.Second
+	leaseRenewSafetyMargin    = 10 * time.Second
+	maxLeaseRenewFailures     = 3
+	defaultLeaseRenewInterval = 20 * time.Second
+	defaultLeaseTTL           = time.Minute
+)
 
 // UploadCatalog is the durable upload-session boundary required by Pipeline.
 type UploadCatalog interface {
@@ -61,6 +70,7 @@ type Config struct {
 	DisableHashing     bool
 	Random             io.Reader
 	LeaseRenewInterval time.Duration
+	LeaseTTL           time.Duration
 }
 
 type Pipeline struct {
@@ -75,8 +85,11 @@ func NewPipeline(catalog UploadCatalog, channels ChannelResolver, storage telegr
 	if cfg.Random == nil {
 		cfg.Random = rand.Reader
 	}
+	if cfg.LeaseTTL <= 0 {
+		cfg.LeaseTTL = defaultLeaseTTL
+	}
 	if cfg.LeaseRenewInterval <= 0 {
-		cfg.LeaseRenewInterval = defaultLeaseRenewInterval
+		cfg.LeaseRenewInterval = min(defaultLeaseRenewInterval, max(cfg.LeaseTTL/3, time.Millisecond))
 	}
 	return &Pipeline{catalog: catalog, channels: channels, storage: storage, keys: keys, config: cfg}
 }
@@ -230,7 +243,7 @@ func (p *Pipeline) UploadPart(ctx context.Context, request UploadPartRequest) (*
 		}
 	}
 
-	storeCtx, cancelStore := partCleanupContext(ctx)
+	storeCtx, cancelStore := detachedContext(ctx, storePartTimeout)
 	defer cancelStore()
 	part, err := p.catalog.StorePart(storeCtx, uploads.StorePartInput{
 		UploadID:    request.UploadID,
@@ -243,11 +256,78 @@ func (p *Pipeline) UploadPart(ctx context.Context, request UploadPartRequest) (*
 		BlockHashes: append([]byte(nil), blockHashes...),
 	})
 	if err != nil {
-		cleanupErr := p.deleteUploaded(ctx, request.UserID, stored)
-		return nil, errors.Join(err, cleanupErr)
+		return p.reconcileStorePartError(ctx, request, claim.LeaseToken, stored, err)
 	}
 	slog.DebugContext(ctx, "upload part completed", "upload_id", request.UploadID, "part_no", request.PartNo, "channel_id", stored.ChannelID, "message_id", stored.MessageID, "stored_size", stored.Size)
 	return &UploadPartResult{Part: part}, nil
+}
+
+func isStoredPartMatch(part *sqlcgen.UploadPart, stored telegramstore.StoredPart) bool {
+	return part != nil &&
+		part.State == sqlcgen.UploadPartStateStored &&
+		part.MessageID.Valid &&
+		part.MessageID.Int64 == stored.MessageID &&
+		part.ChannelID == stored.ChannelID
+}
+
+// reconcileStorePartError verifies persisted state before deleting a Telegram
+// message on StorePart errors: an auto-commit UPDATE may have succeeded right
+// as storeCtx expired, and deleting a committed message causes permanent 502s.
+func (p *Pipeline) reconcileStorePartError(ctx context.Context, request UploadPartRequest, leaseToken uuid.UUID, stored telegramstore.StoredPart, storeErr error) (*UploadPartResult, error) {
+	verify := func() (*sqlcgen.UploadPart, error) {
+		verifyCtx, cancelVerify := detachedContext(ctx, storePartVerifyTimeout)
+		defer cancelVerify()
+		return p.catalog.GetPart(verifyCtx, request.UserID, request.UploadID, request.PartNo)
+	}
+	existing, verifyErr := verify()
+	if verifyErr == nil && isStoredPartMatch(existing, stored) {
+		slog.WarnContext(ctx, "upload part stored despite StorePart error",
+			"upload_id", request.UploadID, "part_no", request.PartNo,
+			"channel_id", stored.ChannelID, "message_id", stored.MessageID,
+			"store_error", storeErr)
+		return &UploadPartResult{Part: existing}, nil
+	}
+	if !errors.Is(storeErr, uploads.ErrLeaseLost) && verifyErr == nil && existing != nil && existing.State == sqlcgen.UploadPartStateUploading {
+		// Fence our lease_token via FailPart before deleting from Telegram:
+		// a plain SELECT can still see 'uploading' while a timed-out StorePart
+		// UPDATE is finishing on the PostgreSQL backend.
+		failCtx, cancelFail := partCleanupContext(ctx)
+		_, failErr := p.catalog.FailPart(failCtx, uploads.FailPartInput{
+			UploadID:   request.UploadID,
+			PartNo:     request.PartNo,
+			LeaseToken: leaseToken,
+			ErrorCode:  "store_part_failed",
+		})
+		cancelFail()
+		if failErr == nil {
+			cleanupErr := p.deleteUploaded(ctx, request.UserID, stored)
+			return nil, errors.Join(storeErr, cleanupErr)
+		}
+		if !errors.Is(failErr, uploads.ErrLeaseLost) {
+			slog.WarnContext(ctx, "failed to fence upload part lease after StorePart error; skipping Telegram cleanup",
+				"upload_id", request.UploadID, "part_no", request.PartNo,
+				"channel_id", stored.ChannelID, "message_id", stored.MessageID,
+				"store_error", storeErr, "fail_error", failErr)
+			return nil, errors.Join(storeErr, failErr)
+		}
+		existing, verifyErr = verify()
+		if verifyErr == nil && isStoredPartMatch(existing, stored) {
+			slog.WarnContext(ctx, "upload part stored while fencing lease after StorePart error",
+				"upload_id", request.UploadID, "part_no", request.PartNo,
+				"channel_id", stored.ChannelID, "message_id", stored.MessageID,
+				"store_error", storeErr)
+			return &UploadPartResult{Part: existing}, nil
+		}
+	}
+	if errors.Is(verifyErr, uploads.ErrNotFound) || (verifyErr == nil && existing != nil) {
+		cleanupErr := p.deleteUploaded(ctx, request.UserID, stored)
+		return nil, errors.Join(storeErr, cleanupErr)
+	}
+	slog.WarnContext(ctx, "failed to verify upload part state after StorePart error; skipping Telegram cleanup",
+		"upload_id", request.UploadID, "part_no", request.PartNo,
+		"channel_id", stored.ChannelID, "message_id", stored.MessageID,
+		"store_error", storeErr, "verify_error", verifyErr)
+	return nil, errors.Join(storeErr, verifyErr)
 }
 
 // claimPart waits for an overlapping request instead of rejecting an otherwise
@@ -305,24 +385,61 @@ func (p *Pipeline) failPart(ctx context.Context, request UploadPartRequest, leas
 
 func (p *Pipeline) renewPartLease(ctx context.Context, cancel context.CancelCauseFunc, request UploadPartRequest, leaseToken uuid.UUID) <-chan error {
 	errorsCh := make(chan error, 1)
+	retryInterval := max(min(p.config.LeaseRenewInterval/2, leaseRenewRetryInterval), time.Millisecond)
+	safetyMargin := min(p.config.LeaseTTL/6, leaseRenewSafetyMargin)
+	leaseBudget := max(p.config.LeaseTTL-safetyMargin, time.Millisecond)
+	lastRenewed := time.Now()
 	go func() {
-		ticker := time.NewTicker(p.config.LeaseRenewInterval)
-		defer ticker.Stop()
+		timer := time.NewTimer(p.config.LeaseRenewInterval)
+		defer timer.Stop()
+		consecutiveFailures := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				renewCtx, stop := partCleanupContext(ctx)
-				err := p.catalog.RenewPart(renewCtx, uploads.RenewPartInput{
-					UploadID: request.UploadID, PartNo: request.PartNo, LeaseToken: leaseToken,
-				})
-				stop()
-				if err != nil {
+			case <-timer.C:
+				attemptStart := time.Now()
+				remaining := time.Until(lastRenewed.Add(leaseBudget))
+				if remaining <= 0 {
+					err := context.DeadlineExceeded
 					errorsCh <- err
 					cancel(err)
 					return
 				}
+				callTimeout := min(leaseRenewTimeout, remaining)
+				renewCtx, stop := context.WithTimeout(ctx, callTimeout)
+				err := p.catalog.RenewPart(renewCtx, uploads.RenewPartInput{
+					UploadID: request.UploadID, PartNo: request.PartNo, LeaseToken: leaseToken,
+				})
+				stop()
+				if err == nil {
+					consecutiveFailures = 0
+					lastRenewed = attemptStart
+					nextWait := max(time.Until(lastRenewed.Add(p.config.LeaseRenewInterval)), retryInterval)
+					timer.Reset(nextWait)
+					continue
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if errors.Is(err, uploads.ErrLeaseLost) {
+					errorsCh <- err
+					cancel(err)
+					return
+				}
+				consecutiveFailures++
+				remaining = time.Until(lastRenewed.Add(leaseBudget))
+				slog.WarnContext(ctx, "transient upload part lease renewal failure",
+					"upload_id", request.UploadID, "part_no", request.PartNo,
+					"attempt", consecutiveFailures, "max_attempts", maxLeaseRenewFailures,
+					"lease_budget_remaining", remaining,
+					"error", err)
+				if consecutiveFailures >= maxLeaseRenewFailures || remaining <= retryInterval {
+					errorsCh <- err
+					cancel(err)
+					return
+				}
+				timer.Reset(retryInterval)
 			}
 		}
 	}()
@@ -338,15 +455,21 @@ func pendingRenewError(errorsCh <-chan error) error {
 	}
 }
 
+func detachedContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+}
+
 func partCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), partCleanupTimeout)
+	return detachedContext(ctx, partCleanupTimeout)
 }
 
 func (p *Pipeline) deleteUploaded(ctx context.Context, userID int64, part telegramstore.StoredPart) error {
 	if part.ChannelID == 0 || part.MessageID <= 0 {
 		return nil
 	}
-	if err := p.storage.DeleteMessages(ctx, userID, part.ChannelID, []int64{part.MessageID}); err != nil {
+	cleanupCtx, cancel := partCleanupContext(ctx)
+	defer cancel()
+	if err := p.storage.DeleteMessages(cleanupCtx, userID, part.ChannelID, []int64{part.MessageID}); err != nil {
 		return fmt.Errorf("compensate Telegram upload: %w", err)
 	}
 	return nil
