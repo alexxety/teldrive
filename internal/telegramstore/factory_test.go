@@ -1,18 +1,26 @@
 package telegramstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/clock"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+
+	"github.com/tgdrive/teldrive/v2/internal/db/sqlcgen"
+	"github.com/tgdrive/teldrive/v2/internal/dbtypes"
+	"github.com/tgdrive/teldrive/v2/internal/secureblob"
+	"github.com/tgdrive/teldrive/v2/internal/telethonsession"
 )
 
 func TestFactoryNTPIsOptInAndShared(t *testing.T) {
@@ -190,5 +198,120 @@ func TestFactoryPooledMigrationRetainsConnectionCountAndReusesDCs(t *testing.T) 
 				t.Fatal("home and target pools must all close exactly once")
 			}
 		})
+	}
+}
+
+type stubSessionStorageQueries struct {
+	mu          sync.Mutex
+	ciphertext  []byte
+	updateCalls int
+}
+
+func (q *stubSessionStorageQueries) GetActiveSession(_ context.Context, arg sqlcgen.GetActiveSessionParams) (*sqlcgen.Session, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return &sqlcgen.Session{
+		ID:              arg.SessionID,
+		UserID:          arg.UserID,
+		TelegramSession: append([]byte(nil), q.ciphertext...),
+	}, nil
+}
+
+func (q *stubSessionStorageQueries) UpdateSessionTelegramSession(_ context.Context, arg sqlcgen.UpdateSessionTelegramSessionParams) (int64, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.updateCalls++
+	q.ciphertext = append([]byte(nil), arg.TelegramSession...)
+	return 1, nil
+}
+
+func testGotdSessionBytes(t *testing.T, dc int, addr string, fill byte, salt int64) []byte {
+	t.Helper()
+	memory := new(session.StorageMemory)
+	if err := (&session.Loader{Storage: memory}).Save(context.Background(), &session.Data{
+		DC:      dc,
+		Addr:    addr,
+		AuthKey: bytes.Repeat([]byte{fill}, 256),
+		Salt:    salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := memory.Bytes(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestDatabaseSessionStorageDeduplicatesUnchangedTelethonSession(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cipher, err := secureblob.NewWithKey(bytes.Repeat([]byte{1}, 32), bytes.NewReader(bytes.Repeat([]byte{2}, 24*8)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialRaw := testGotdSessionBytes(t, 2, "149.154.167.51:443", 0x11, 100)
+	initialEncoded, err := telethonsession.EncodeGotd(ctx, initialRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialCiphertext, err := cipher.Seal("telegram-session", []byte(initialEncoded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries := &stubSessionStorageQueries{ciphertext: initialCiphertext}
+	storage := &databaseSessionStorage{
+		queries:   queries,
+		cipher:    cipher,
+		sessionID: dbtypes.UUID(uuid.New()),
+		userID:    1001,
+	}
+
+	if _, err := storage.LoadSession(ctx); err != nil {
+		t.Fatalf("LoadSession() error = %v", err)
+	}
+
+	// Only Salt changed (DC and AuthKey identical): must not hit the database.
+	sameKeyDifferentSalt := testGotdSessionBytes(t, 2, "149.154.167.51:443", 0x11, 999)
+	if err := storage.StoreSession(ctx, sameKeyDifferentSalt); err != nil {
+		t.Fatalf("StoreSession(same key/DC) error = %v", err)
+	}
+	if err := storage.StoreSession(ctx, initialRaw); err != nil {
+		t.Fatalf("StoreSession(repeat) error = %v", err)
+	}
+	if queries.updateCalls != 0 {
+		t.Fatalf("updateCalls = %d after unchanged DC/AuthKey writes, want 0", queries.updateCalls)
+	}
+
+	// AuthKey rotation on the same DC must persist once, then deduplicate repeats.
+	rotatedKey := testGotdSessionBytes(t, 2, "149.154.167.51:443", 0x22, 1000)
+	if err := storage.StoreSession(ctx, rotatedKey); err != nil {
+		t.Fatalf("StoreSession(rotated AuthKey) error = %v", err)
+	}
+	if err := storage.StoreSession(ctx, testGotdSessionBytes(t, 2, "149.154.167.51:443", 0x22, 2000)); err != nil {
+		t.Fatalf("StoreSession(rotated AuthKey repeat) error = %v", err)
+	}
+	if queries.updateCalls != 1 {
+		t.Fatalf("updateCalls = %d after AuthKey rotation, want 1", queries.updateCalls)
+	}
+
+	// DC change with same AuthKey must also persist.
+	migratedDC := testGotdSessionBytes(t, 4, "149.154.167.91:443", 0x22, 3000)
+	if err := storage.StoreSession(ctx, migratedDC); err != nil {
+		t.Fatalf("StoreSession(changed DC) error = %v", err)
+	}
+	if queries.updateCalls != 2 {
+		t.Fatalf("updateCalls = %d after DC migration, want 2", queries.updateCalls)
+	}
+	plain, err := cipher.Open("telegram-session", queries.ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEncoded, err := telethonsession.EncodeGotd(ctx, migratedDC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(plain) != wantEncoded {
+		t.Fatalf("stored session = %q, want %q", plain, wantEncoded)
 	}
 }

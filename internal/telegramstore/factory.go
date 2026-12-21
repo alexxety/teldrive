@@ -394,11 +394,18 @@ func (p *DatabaseClientProvider) Client(ctx context.Context, userID int64, _ Ope
 	return p.factory.NewForAccount(storage, userID, nil)
 }
 
+type sessionStorageQueries interface {
+	GetActiveSession(context.Context, sqlcgen.GetActiveSessionParams) (*sqlcgen.Session, error)
+	UpdateSessionTelegramSession(context.Context, sqlcgen.UpdateSessionTelegramSessionParams) (int64, error)
+}
+
 type databaseSessionStorage struct {
-	queries   *sqlcgen.Queries
-	cipher    *secureblob.Cipher
-	sessionID pgtype.UUID
-	userID    int64
+	queries     sessionStorageQueries
+	cipher      *secureblob.Cipher
+	sessionID   pgtype.UUID
+	userID      int64
+	mu          sync.Mutex
+	lastEncoded string
 }
 
 func (s *databaseSessionStorage) LoadSession(ctx context.Context) ([]byte, error) {
@@ -415,10 +422,14 @@ func (s *databaseSessionStorage) LoadSession(ctx context.Context) ([]byte, error
 	if err != nil {
 		return nil, fmt.Errorf("decrypt Telegram session: %w", err)
 	}
-	raw, err := telethonsession.DecodeToGotd(ctx, string(plain))
+	encoded := strings.TrimSpace(string(plain))
+	raw, err := telethonsession.DecodeToGotd(ctx, encoded)
 	if err != nil {
 		return nil, fmt.Errorf("load Telethon Telegram session: %w", err)
 	}
+	s.mu.Lock()
+	s.lastEncoded = encoded
+	s.mu.Unlock()
 	return raw, nil
 }
 
@@ -429,6 +440,16 @@ func (s *databaseSessionStorage) StoreSession(ctx context.Context, data []byte) 
 	encoded, err := telethonsession.EncodeGotd(ctx, data)
 	if err != nil {
 		return fmt.Errorf("encode Telegram session update as Telethon: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Telethon StringSession encodes only DC and AuthKey; skip redundant
+	// DB writes triggered by gotd salt refreshes to avoid row-lock contention.
+	// Note: skipping unchanged writes means session revocation is no longer
+	// detected lazily on salt refresh here; revocation remains enforced on
+	// HTTP authentication (GetActiveSession) and on LoadSession or DC/AuthKey changes.
+	if s.lastEncoded != "" && encoded == s.lastEncoded {
+		return nil
 	}
 	ciphertext, err := s.cipher.Seal("telegram-session", []byte(encoded))
 	if err != nil {
@@ -443,6 +464,7 @@ func (s *databaseSessionStorage) StoreSession(ctx context.Context, data []byte) 
 	if count == 0 {
 		return ErrClientUnavailable
 	}
+	s.lastEncoded = encoded
 	return nil
 }
 

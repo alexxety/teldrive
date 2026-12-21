@@ -733,6 +733,7 @@ const touchAPIKey = `-- name: TouchAPIKey :exec
 UPDATE /* TEMPLATE: schema */api_keys
 SET last_used_at = now()
 WHERE id = $1
+  AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds')
 `
 
 func (q *Queries) TouchAPIKey(ctx context.Context, id pgtype.UUID) error {
@@ -745,6 +746,7 @@ UPDATE /* TEMPLATE: schema */sessions
 SET last_used_at = now()
 WHERE id = $1
   AND revoked_at IS NULL
+  AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds')
 `
 
 func (q *Queries) TouchSession(ctx context.Context, sessionID pgtype.UUID) error {
