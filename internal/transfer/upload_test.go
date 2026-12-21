@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/tgdrive/teldrive/v2/internal/db/sqlcgen"
 	"github.com/tgdrive/teldrive/v2/internal/telegramstore"
@@ -146,12 +147,17 @@ func TestDeleteUploadedCompensation(t *testing.T) {
 	if err := pipeline.deleteUploaded(context.Background(), 1, telegramstore.StoredPart{}); err != nil {
 		t.Fatalf("empty part deletion error = %v", err)
 	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
 	part := telegramstore.StoredPart{ChannelID: 9, MessageID: 7}
-	if err := pipeline.deleteUploaded(context.Background(), 1, part); err != nil {
+	if err := pipeline.deleteUploaded(canceledCtx, 1, part); err != nil {
 		t.Fatalf("deleteUploaded() error = %v", err)
 	}
 	if len(storage.deleted) != 1 || storage.deleted[0] != 7 {
 		t.Fatalf("deleted messages = %#v", storage.deleted)
+	}
+	if storage.lastCtxErr != nil || !storage.lastHadDeadline {
+		t.Fatalf("deleteUploaded() ctx err = %v, hadDeadline = %v", storage.lastCtxErr, storage.lastHadDeadline)
 	}
 	storage.err = errors.New("delete failed")
 	if err := pipeline.deleteUploaded(context.Background(), 1, part); err == nil {
@@ -325,8 +331,10 @@ func (c *cleanupCatalog) FailPart(ctx context.Context, _ uploads.FailPartInput) 
 }
 
 type deleteStorage struct {
-	deleted []int64
-	err     error
+	deleted         []int64
+	err             error
+	lastCtxErr      error
+	lastHadDeadline bool
 }
 
 func (*deleteStorage) Upload(context.Context, telegramstore.UploadRequest) (telegramstore.StoredPart, error) {
@@ -335,7 +343,9 @@ func (*deleteStorage) Upload(context.Context, telegramstore.UploadRequest) (tele
 func (*deleteStorage) OpenRange(context.Context, telegramstore.RangeRequest) (io.ReadCloser, error) {
 	return nil, errors.New("not used")
 }
-func (s *deleteStorage) DeleteMessages(_ context.Context, _ int64, _ int64, ids []int64) error {
+func (s *deleteStorage) DeleteMessages(ctx context.Context, _ int64, _ int64, ids []int64) error {
+	s.lastCtxErr = ctx.Err()
+	_, s.lastHadDeadline = ctx.Deadline()
 	if s.err != nil {
 		return s.err
 	}
@@ -374,5 +384,401 @@ func TestRandomizedPartName(t *testing.T) {
 	second := pipeline.partName(session, 1)
 	if first == second || len(first) != 64 || len(second) != 64 {
 		t.Fatalf("randomized names = %q, %q", first, second)
+	}
+}
+
+type storeRaceCatalog struct {
+	mu          sync.Mutex
+	uploadID    uuid.UUID
+	leaseToken  uuid.UUID
+	storeErr    error
+	storeCalled bool
+	verifyPart  *sqlcgen.UploadPart
+	verifyErr   error
+	verifySeq   []struct {
+		part *sqlcgen.UploadPart
+		err  error
+	}
+	verifyCalls  int
+	failErr      error
+	failCalls    int
+	lastFailIn   uploads.FailPartInput
+	renewResults []error
+	renewCalls   int
+	onRenew      func(attempt int)
+}
+
+func newStoreRaceCatalog() *storeRaceCatalog {
+	return &storeRaceCatalog{uploadID: uuid.New(), leaseToken: uuid.New()}
+}
+
+func (c *storeRaceCatalog) Get(context.Context, int64, uuid.UUID) (*sqlcgen.UploadSession, error) {
+	return &sqlcgen.UploadSession{Name: "file.bin", ExpectedSize: 4, PartSize: 4}, nil
+}
+
+func (c *storeRaceCatalog) GetPart(ctx context.Context, _ int64, _ uuid.UUID, _ int32) (*sqlcgen.UploadPart, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.storeCalled {
+		return nil, uploads.ErrNotFound
+	}
+	idx := c.verifyCalls
+	c.verifyCalls++
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if idx < len(c.verifySeq) {
+		return c.verifySeq[idx].part, c.verifySeq[idx].err
+	}
+	return c.verifyPart, c.verifyErr
+}
+
+func (c *storeRaceCatalog) ClaimPart(context.Context, uploads.ClaimPartInput) (*uploads.ClaimPartResult, error) {
+	return &uploads.ClaimPartResult{Part: &sqlcgen.UploadPart{}, LeaseToken: c.leaseToken}, nil
+}
+
+func (c *storeRaceCatalog) RenewPart(context.Context, uploads.RenewPartInput) error {
+	c.mu.Lock()
+	c.renewCalls++
+	attempt := c.renewCalls
+	var err error
+	if attempt-1 < len(c.renewResults) {
+		err = c.renewResults[attempt-1]
+	}
+	cb := c.onRenew
+	c.mu.Unlock()
+	if cb != nil {
+		cb(attempt)
+	}
+	return err
+}
+
+func (c *storeRaceCatalog) StorePart(context.Context, uploads.StorePartInput) (*sqlcgen.UploadPart, error) {
+	c.mu.Lock()
+	c.storeCalled = true
+	err := c.storeErr
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return &sqlcgen.UploadPart{
+		ChannelID: 9,
+		MessageID: pgtype.Int8{Int64: 7, Valid: true},
+		State:     sqlcgen.UploadPartStateStored,
+	}, nil
+}
+
+func (c *storeRaceCatalog) FailPart(_ context.Context, in uploads.FailPartInput) (*sqlcgen.UploadPart, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failCalls++
+	c.lastFailIn = in
+	if c.failErr != nil {
+		return nil, c.failErr
+	}
+	return &sqlcgen.UploadPart{State: sqlcgen.UploadPartStateFailed}, nil
+}
+
+func (c *storeRaceCatalog) renewCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.renewCalls
+}
+
+type recordingUploadStorage struct {
+	mu      sync.Mutex
+	deleted []int64
+	wait    <-chan struct{}
+}
+
+func (s *recordingUploadStorage) Upload(ctx context.Context, request telegramstore.UploadRequest) (telegramstore.StoredPart, error) {
+	if s.wait != nil {
+		select {
+		case <-s.wait:
+		case <-ctx.Done():
+			return telegramstore.StoredPart{}, context.Cause(ctx)
+		}
+	}
+	data, err := io.ReadAll(request.Reader)
+	if err != nil {
+		return telegramstore.StoredPart{}, err
+	}
+	return telegramstore.StoredPart{ChannelID: request.ChannelID, MessageID: 7, Size: int64(len(data))}, nil
+}
+
+func (*recordingUploadStorage) OpenRange(context.Context, telegramstore.RangeRequest) (io.ReadCloser, error) {
+	return nil, errors.New("not used")
+}
+
+func (s *recordingUploadStorage) DeleteMessages(_ context.Context, _ int64, _ int64, ids []int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleted = append(s.deleted, ids...)
+	return nil
+}
+
+func (*recordingUploadStorage) CopyPart(context.Context, int64, int64, int64, int64) (telegramstore.StoredPart, error) {
+	return telegramstore.StoredPart{}, errors.New("not used")
+}
+
+func (*recordingUploadStorage) CreateChannel(context.Context, int64, string) (telegramstore.Channel, error) {
+	return telegramstore.Channel{}, errors.New("not used")
+}
+
+func (*recordingUploadStorage) DeleteChannel(context.Context, int64, int64) error { return nil }
+
+func (s *recordingUploadStorage) deletedIDs() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int64(nil), s.deleted...)
+}
+
+func TestUploadPartStorePartTimeoutAlreadyCommittedReturnsSuccessWithoutDelete(t *testing.T) {
+	t.Parallel()
+	catalog := newStoreRaceCatalog()
+	catalog.storeErr = context.DeadlineExceeded
+	catalog.verifyPart = &sqlcgen.UploadPart{
+		ChannelID: 9,
+		MessageID: pgtype.Int8{Int64: 7, Valid: true},
+		State:     sqlcgen.UploadPartStateStored,
+	}
+	storage := &recordingUploadStorage{}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{})
+
+	result, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart() error = %v, want nil", err)
+	}
+	if result == nil || result.Part != catalog.verifyPart || result.Existing {
+		t.Fatalf("UploadPart() result = %#v", result)
+	}
+	if got := storage.deletedIDs(); len(got) != 0 {
+		t.Fatalf("DeleteMessages called for committed part: %v", got)
+	}
+	if catalog.verifyCalls != 1 || catalog.failCalls != 0 {
+		t.Fatalf("verifyCalls = %d, failCalls = %d", catalog.verifyCalls, catalog.failCalls)
+	}
+}
+
+func TestUploadPartStorePartTimeoutVerifyErrorSkipsDelete(t *testing.T) {
+	t.Parallel()
+	verifyErr := errors.New("postgres connection refused")
+	catalog := newStoreRaceCatalog()
+	catalog.storeErr = context.DeadlineExceeded
+	catalog.verifyErr = verifyErr
+	storage := &recordingUploadStorage{}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{})
+
+	_, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, verifyErr) {
+		t.Fatalf("UploadPart() error = %v, want both store and verify errors", err)
+	}
+	if got := storage.deletedIDs(); len(got) != 0 {
+		t.Fatalf("DeleteMessages called with unknown DB state: %v", got)
+	}
+	if catalog.verifyCalls != 1 || catalog.failCalls != 0 {
+		t.Fatalf("verifyCalls = %d, failCalls = %d", catalog.verifyCalls, catalog.failCalls)
+	}
+}
+
+func TestUploadPartStorePartTimeoutStillUploadingDeletesAndFailsLease(t *testing.T) {
+	t.Parallel()
+	catalog := newStoreRaceCatalog()
+	catalog.storeErr = context.DeadlineExceeded
+	catalog.verifyPart = &sqlcgen.UploadPart{
+		ChannelID: 9,
+		State:     sqlcgen.UploadPartStateUploading,
+	}
+	storage := &recordingUploadStorage{}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{})
+
+	_, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("UploadPart() error = %v, want deadline exceeded", err)
+	}
+	if got := storage.deletedIDs(); len(got) != 1 || got[0] != 7 {
+		t.Fatalf("deleted messages = %v, want [7]", got)
+	}
+	if catalog.verifyCalls != 1 || catalog.failCalls != 1 || catalog.lastFailIn.LeaseToken != catalog.leaseToken {
+		t.Fatalf("verifyCalls=%d failCalls=%d failToken=%v want=%v", catalog.verifyCalls, catalog.failCalls, catalog.lastFailIn.LeaseToken, catalog.leaseToken)
+	}
+}
+
+func TestUploadPartStorePartTimeoutCommitsWhileFencingLease(t *testing.T) {
+	t.Parallel()
+	committed := &sqlcgen.UploadPart{
+		ChannelID: 9,
+		MessageID: pgtype.Int8{Int64: 7, Valid: true},
+		State:     sqlcgen.UploadPartStateStored,
+	}
+	catalog := newStoreRaceCatalog()
+	catalog.storeErr = context.DeadlineExceeded
+	catalog.failErr = uploads.ErrLeaseLost
+	catalog.verifySeq = []struct {
+		part *sqlcgen.UploadPart
+		err  error
+	}{
+		{part: &sqlcgen.UploadPart{ChannelID: 9, State: sqlcgen.UploadPartStateUploading}},
+		{part: committed},
+	}
+	storage := &recordingUploadStorage{}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{})
+
+	result, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart() error = %v, want nil when StorePart commits during fence", err)
+	}
+	if result == nil || result.Part != committed {
+		t.Fatalf("UploadPart() result = %#v", result)
+	}
+	if got := storage.deletedIDs(); len(got) != 0 {
+		t.Fatalf("DeleteMessages called for late-committed part: %v", got)
+	}
+	if catalog.verifyCalls != 2 || catalog.failCalls != 1 {
+		t.Fatalf("verifyCalls=%d failCalls=%d, want 2/1", catalog.verifyCalls, catalog.failCalls)
+	}
+}
+
+func TestUploadPartStorePartTimeoutFenceErrorSkipsDelete(t *testing.T) {
+	t.Parallel()
+	fenceErr := errors.New("postgres unavailable during failPart")
+	catalog := newStoreRaceCatalog()
+	catalog.storeErr = context.DeadlineExceeded
+	catalog.verifyPart = &sqlcgen.UploadPart{ChannelID: 9, State: sqlcgen.UploadPartStateUploading}
+	catalog.failErr = fenceErr
+	storage := &recordingUploadStorage{}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{})
+
+	_, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, fenceErr) {
+		t.Fatalf("UploadPart() error = %v, want store and fence errors", err)
+	}
+	if got := storage.deletedIDs(); len(got) != 0 {
+		t.Fatalf("DeleteMessages called when lease fence failed: %v", got)
+	}
+}
+
+func TestUploadPartStorePartTimeoutDifferentStoredMessageDeletesOrphanWithoutFailPart(t *testing.T) {
+	t.Parallel()
+	catalog := newStoreRaceCatalog()
+	catalog.storeErr = context.DeadlineExceeded
+	catalog.verifyPart = &sqlcgen.UploadPart{
+		ChannelID: 9,
+		MessageID: pgtype.Int8{Int64: 99, Valid: true},
+		State:     sqlcgen.UploadPartStateStored,
+	}
+	storage := &recordingUploadStorage{}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{})
+
+	_, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("UploadPart() error = %v, want deadline exceeded", err)
+	}
+	if got := storage.deletedIDs(); len(got) != 1 || got[0] != 7 {
+		t.Fatalf("deleted messages = %v, want [7]", got)
+	}
+	if catalog.verifyCalls != 1 || catalog.failCalls != 0 {
+		t.Fatalf("verifyCalls = %d, failCalls = %d", catalog.verifyCalls, catalog.failCalls)
+	}
+}
+
+func TestUploadPartStorePartLeaseLostDeletesImmediatelyWithoutVerify(t *testing.T) {
+	t.Parallel()
+	catalog := newStoreRaceCatalog()
+	catalog.storeErr = uploads.ErrLeaseLost
+	storage := &recordingUploadStorage{}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{})
+
+	_, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if !errors.Is(err, uploads.ErrLeaseLost) {
+		t.Fatalf("UploadPart() error = %v, want ErrLeaseLost", err)
+	}
+	if got := storage.deletedIDs(); len(got) != 1 || got[0] != 7 {
+		t.Fatalf("deleted messages = %v, want [7]", got)
+	}
+	if catalog.verifyCalls != 0 || catalog.failCalls != 0 {
+		t.Fatalf("verifyCalls = %d, failCalls = %d, want 0/0", catalog.verifyCalls, catalog.failCalls)
+	}
+}
+
+func TestUploadPartRenewLeaseSurvivesTransientError(t *testing.T) {
+	t.Parallel()
+	recovered := make(chan struct{})
+	var once sync.Once
+	catalog := newStoreRaceCatalog()
+	catalog.renewResults = []error{context.DeadlineExceeded, nil}
+	catalog.onRenew = func(attempt int) {
+		if attempt >= 2 {
+			once.Do(func() { close(recovered) })
+		}
+	}
+	storage := &recordingUploadStorage{wait: recovered}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{LeaseRenewInterval: 2 * time.Millisecond})
+
+	result, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart() error = %v, want success after transient renew recovery", err)
+	}
+	if result == nil || result.Part.State != sqlcgen.UploadPartStateStored {
+		t.Fatalf("UploadPart() result = %#v", result)
+	}
+	if catalog.renewCount() < 2 {
+		t.Fatalf("renewCalls = %d, want >= 2", catalog.renewCount())
+	}
+}
+
+func TestUploadPartRenewLeaseCancelsImmediatelyOnLeaseLost(t *testing.T) {
+	t.Parallel()
+	catalog := newStoreRaceCatalog()
+	catalog.renewResults = []error{uploads.ErrLeaseLost}
+	storage := &recordingUploadStorage{wait: make(chan struct{})}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{LeaseRenewInterval: 2 * time.Millisecond})
+
+	_, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if !errors.Is(err, uploads.ErrLeaseLost) {
+		t.Fatalf("UploadPart() error = %v, want ErrLeaseLost", err)
+	}
+	if catalog.renewCount() != 1 {
+		t.Fatalf("renewCalls = %d, want 1", catalog.renewCount())
+	}
+}
+
+func TestUploadPartRenewLeaseCancelsAfterConsecutiveTransientErrors(t *testing.T) {
+	t.Parallel()
+	catalog := newStoreRaceCatalog()
+	catalog.renewResults = []error{
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+	}
+	storage := &recordingUploadStorage{wait: make(chan struct{})}
+	pipeline := NewPipeline(catalog, fixedChannelResolver(9), storage, nil, Config{LeaseRenewInterval: 2 * time.Millisecond})
+
+	_, err := pipeline.UploadPart(context.Background(), UploadPartRequest{
+		UserID: 1, UploadID: catalog.uploadID, PartNo: 1, PlainSize: 4, Body: bytes.NewBufferString("data"),
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("UploadPart() error = %v, want context.DeadlineExceeded", err)
+	}
+	if catalog.renewCount() != maxLeaseRenewFailures {
+		t.Fatalf("renewCalls = %d, want %d", catalog.renewCount(), maxLeaseRenewFailures)
 	}
 }
